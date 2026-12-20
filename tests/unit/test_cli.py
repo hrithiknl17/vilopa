@@ -38,6 +38,30 @@ def test_scan_needs_the_dsn_variable(monkeypatch: pytest.MonkeyPatch) -> None:
     assert "VILOPA_TEST_UNSET_DSN is not set" in result.output
 
 
+def test_init_needs_the_dsn_variable(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    monkeypatch.delenv("VILOPA_TEST_UNSET_DSN", raising=False)
+    out = tmp_path / "datamap.yaml"
+    result = runner.invoke(app, ["init", "-o", str(out), "--dsn-env", "VILOPA_TEST_UNSET_DSN"])
+    assert result.exit_code == 2
+    assert "VILOPA_TEST_UNSET_DSN is not set" in result.output
+    assert not out.exists()
+
+
+@pytest.mark.parametrize(
+    ("args", "message"),
+    [
+        (["--connector", "Bad-Name"], "--connector"),
+        (["--dsn-env", "lower"], "--dsn-env"),
+    ],
+)
+def test_init_rejects_names_the_map_cannot_hold(
+    args: list[str], message: str, tmp_path: Path
+) -> None:
+    result = runner.invoke(app, ["init", "-o", str(tmp_path / "d.yaml"), *args])
+    assert result.exit_code == 2
+    assert message in result.output
+
+
 def test_lint_rejects_an_invalid_map(tmp_path: Path) -> None:
     path = tmp_path / "bad.yaml"
     path.write_text("version: 1\n", encoding="utf-8")
