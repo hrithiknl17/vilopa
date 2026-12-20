@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 from collections.abc import Sequence
+from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
 from typing import Annotated, Any
@@ -18,7 +19,7 @@ from vilopa.core import datamap, plan
 from vilopa.core.detect import ColumnReport, Confidence
 from vilopa.core.lint import LintResult, lint
 from vilopa.core.plan import StepKind
-from vilopa.engine import estimate
+from vilopa.engine import estimate, evidence, execute
 
 app = typer.Typer(
     no_args_is_help=True,
@@ -239,7 +240,9 @@ def plan_command(
         built = plan.build(dm, schemas)
         counts = None
         if values is not None and built.ok:
-            sources = {name: postgres.Source(conn) for name, conn in connections.items()}
+            sources = {
+                name: postgres.Source(conn, schemas[name]) for name, conn in connections.items()
+            }
             counts = estimate.estimate(built, values, sources)
     except psycopg.Error as exc:
         typer.echo(f"cannot read the database: {exc}", err=True)
@@ -294,12 +297,145 @@ def _echo_plan(built: plan.Plan, counts: plan.Estimate | None) -> None:
     _echo_table(("  #", "STEP", "TABLE", "ROWS" if counts else "", "WHAT"), step_rows)
 
 
-def _connect(dsn_env: str) -> postgres.Connection:
+@app.command("erase")
+def erase_command(
+    path: Annotated[Path, typer.Argument(exists=True, dir_okay=False, readable=True)],
+    principal: Annotated[
+        list[str],
+        typer.Option("--principal", help="Identifier as key:value. Repeatable."),
+    ],
+    execute_: Annotated[
+        bool,
+        typer.Option(
+            "--execute",
+            help="Change data. Without it, erase only shows the plan, as vilopa plan does.",
+        ),
+    ] = False,
+    evidence_path: Annotated[
+        Path | None,
+        typer.Option("--evidence", dir_okay=False, help="Write the evidence record (JSON) here."),
+    ] = None,
+    max_rows: Annotated[
+        int, typer.Option(min=1, help="Refuse a run whose step touches more rows than this.")
+    ] = plan.Limits.max_rows,
+    max_fraction: Annotated[
+        float,
+        typer.Option(min=0.0, max=1.0, help="Refuse a run whose step touches more of a table."),
+    ] = plan.Limits.max_fraction,
+) -> None:
+    """Erase one person's data from every mapped table, verify, and record evidence.
+
+    Each connector runs in one transaction. Rows are locked while they are read, the blast
+    radius is checked again on real counts, and the result is verified before commit. If
+    any check fails, everything is rolled back. Needs VILOPA_PEPPER (32+ characters) for
+    pseudonyms and evidence hashes.
+
+    Exits 0 when done or nothing matched, 1 when refused or rolled back, 3 when the run
+    committed but the identifier still appears in a mapped column.
+    """
+    if not execute_:
+        if evidence_path is not None:
+            typer.echo("--evidence needs --execute: a dry run has nothing to prove", err=True)
+            raise typer.Exit(2)
+        typer.echo("dry run: add --execute to change data\n")
+        plan_command(path, principal, max_rows, max_fraction, as_json=False)
+        return
+    try:
+        pepper = execute.Pepper.from_env()
+    except execute.PepperError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(2) from exc
+    try:
+        dm = datamap.load(path)
+    except datamap.DataMapError as exc:
+        for problem in exc.problems:
+            typer.echo(f"{path}: {problem}", err=True)
+        raise typer.Exit(1) from exc
+    try:
+        values = plan.parse_principal(dm, principal)
+    except plan.PrincipalError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(2) from exc
+
+    started = datetime.now(UTC)
+    used = {ref.split(".", 1)[0] for ref in dm.tables}
+    connections: dict[str, postgres.Connection] = {}
+    committed: list[str] = []
+    try:
+        for connector in dm.connectors:
+            if connector.name in used:
+                connections[connector.name] = _connect(connector.dsn_env, read_only=False)
+        schemas = {name: postgres.schema_info(conn) for name, conn in connections.items()}
+        built = plan.build(dm, schemas)
+        targets = {name: postgres.Source(conn, schemas[name]) for name, conn in connections.items()}
+        limits = plan.Limits(max_rows=max_rows, max_fraction=max_fraction)
+        result = execute.execute(built, dm, values, targets, pepper=pepper, limits=limits)
+        if result.committable:
+            for name, conn in connections.items():
+                conn.commit()
+                committed.append(name)
+        else:
+            for conn in connections.values():
+                conn.rollback()
+    except psycopg.Error as exc:
+        if committed:
+            # Commits are sequential, not atomic (ADR 0004). Say exactly what stuck.
+            typer.echo(
+                f"database error after {', '.join(committed)} committed; the rest rolled "
+                f"back. Run erase again to finish: {exc}",
+                err=True,
+            )
+        else:
+            typer.echo(f"database error, rolled back: {exc}", err=True)
+        raise typer.Exit(1) from exc
+    finally:
+        for conn in connections.values():
+            conn.close()
+    finished = datetime.now(UTC)
+
+    rows = [(f"  {s.index + 1}", str(s.kind), s.table, str(s.rows)) for s in result.steps]
+    if rows:
+        _echo_table(("  #", "STEP", "TABLE", "ROWS"), rows)
+    for problem in result.problems:
+        typer.echo(f"{path}: {problem}", err=True)
+    for residue in result.residue:
+        typer.echo(
+            f"residue: {residue.column} {residue.match} the {residue.key} in {residue.rows} row(s)",
+            err=True,
+        )
+    if evidence_path is not None:
+        out = evidence.record(
+            result=result,
+            plan=built,
+            dm=dm,
+            datamap_path=path,
+            principal=values,
+            pepper=pepper,
+            started_at=started,
+            finished_at=finished,
+        )
+        evidence_path.write_text(json.dumps(out, indent=2) + "\n", encoding="utf-8")
+    messages = {
+        execute.Outcome.COMPLETED: "erased and verified",
+        execute.Outcome.NOTHING_FOUND: "nothing matched; nothing was changed",
+        execute.Outcome.RESIDUE: "committed, but the identifier still appears (see above)",
+        execute.Outcome.ABORTED: "refused; everything was rolled back",
+    }
+    typer.echo(f"\n{result.outcome}: {messages[result.outcome]}")
+    if evidence_path is not None:
+        typer.echo(f"evidence: {evidence_path}")
+    if result.outcome is execute.Outcome.ABORTED:
+        raise typer.Exit(1)
+    if result.outcome is execute.Outcome.RESIDUE:
+        raise typer.Exit(3)
+
+
+def _connect(dsn_env: str, *, read_only: bool = True) -> postgres.Connection:
     dsn = os.environ.get(dsn_env)
     if not dsn:
         typer.echo(f"environment variable {dsn_env} is not set", err=True)
         raise typer.Exit(2)
-    return postgres.connect(dsn)
+    return postgres.connect(dsn, read_only=read_only)
 
 
 def _scan(dsn_env: str, schemas: Sequence[str] | None, sample_rows: int) -> list[ColumnReport]:

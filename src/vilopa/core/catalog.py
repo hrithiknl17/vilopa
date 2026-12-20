@@ -50,6 +50,8 @@ class Schema:
     """(schema, table, column) triples declared NOT NULL."""
     primary_keys: dict[tuple[str, str], tuple[str, ...]] = field(default_factory=dict)
     """(schema, table) -> primary key columns, in key order."""
+    column_types: dict[tuple[str, str, str], str] = field(default_factory=dict)
+    """(schema, table, column) -> type name, as the database spells it (`format_type`)."""
 
     @classmethod
     def build(
@@ -57,11 +59,13 @@ class Schema:
         foreign_keys: Iterable[ForeignKey] = (),
         not_null: Iterable[tuple[str, str, str]] = (),
         primary_keys: dict[tuple[str, str], tuple[str, ...]] | None = None,
+        column_types: dict[tuple[str, str, str], str] | None = None,
     ) -> Schema:
         return cls(
             tuple(sorted(foreign_keys, key=lambda fk: (fk.schema, fk.table, fk.name))),
             frozenset(not_null),
             dict(primary_keys or {}),
+            dict(column_types or {}),
         )
 
     def is_nullable(self, schema: str, table: str, column: str) -> bool:
