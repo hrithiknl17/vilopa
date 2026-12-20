@@ -3,10 +3,10 @@
 Delete a person's data from every system you mapped, prove it, and hit the deadline.
 Self-hosted. DPDP-aware. Not legal advice.
 
-> **Status: pre-alpha.** vilopa does not delete anything yet. What exists today: the data map
+> **Status: pre-alpha.** Try it on a copy of your data first. What exists today: the data map
 > format with a validator, `vilopa scan` and `vilopa lint` for finding personal data your map
-> misses, `vilopa plan` for a dry run of an erasure, and a demo shop database seeded with
-> canary data for testing erasure. Follow the [roadmap](#roadmap).
+> misses, `vilopa plan` for a dry run, `vilopa erase` for Postgres, and a demo shop
+> seeded with canary data for testing erasure. Follow the [roadmap](#roadmap).
 
 ![vilopa lint catching an undocumented phone column](https://raw.githubusercontent.com/hrithiknl17/vilopa/main/docs/demo.gif)
 
@@ -130,6 +130,32 @@ $ uv run vilopa plan examples/bharat-bazaar/datamap.yaml --principal email:priya
 
 Without `--principal`, only the plan's structure is shown. `--json` prints it for tools.
 
+## Erasing: `vilopa erase`
+
+```console
+$ export VILOPA_PEPPER=...   # 32+ character secret; keep it like a signing key
+$ uv run vilopa erase examples/bharat-bazaar/datamap.yaml \
+    --principal email:priya@example.test --execute --evidence evidence.json
+```
+
+Without `--execute` it only shows the plan. With it, each connector runs in one
+transaction ([ADR 0004](docs/adr/0004-one-transaction-per-connector.md)): target rows are
+read and locked, the blast radius is checked again on real counts, the steps run, and the
+result is verified before commit. A step that changes a different number of rows than it
+locked, a row still found after its delete, or a blast-radius breach rolls everything back.
+
+- `pseudonymize` writes a keyed token (`vp_<key id>_…`), the same one for the same person and
+  column, so a repeat run changes nothing and reports still group the person's rows. NULLs
+  stay NULL.
+- After the run, every mapped email, phone and free-text column that is not retained is
+  searched for the person's identifiers. A hit (say, a friend's support ticket quoting the
+  email) is reported as residue: the run commits, and the command exits 3 so a person looks.
+- The evidence record holds counts, keyed hashes of the identifiers, the data map and plan
+  hashes, and every retain reason. Never the values.
+
+Exit codes: 0 erased (or nothing matched), 1 refused and rolled back, 2 bad input, 3
+committed with residue.
+
 ## Development
 
 Needs [uv](https://docs.astral.sh/uv/) and Docker.
@@ -159,7 +185,7 @@ retained, guest support tickets linked only by email, an analytics table with no
 and phone numbers inside free text in four different formats.
 
 Every seeded customer carries a unique canary token in their personal fields. The erasure
-tests will check two things: after erasing one customer, their token appears nowhere
+tests check two things: after erasing one customer, their token appears nowhere
 (**canary**), and every other customer's rows are unchanged (**bystander**). The seed is
 deterministic, so failures reproduce.
 
@@ -168,6 +194,7 @@ deterministic, so failures reproduce.
 - [0001 Postgres is the job queue](docs/adr/0001-postgres-as-the-job-queue.md)
 - [0002 Principals are stored as keyed hashes](docs/adr/0002-hmac-principals.md)
 - [0003 No language model in the deletion path](docs/adr/0003-no-llm-in-the-deletion-path.md)
+- [0004 One transaction per connector, for now](docs/adr/0004-one-transaction-per-connector.md)
 
 ## Roadmap
 
@@ -176,7 +203,8 @@ deterministic, so failures reproduce.
    GitHub Action.
 2. ~~**`vilopa plan`**~~ (done): resolve a person across tables through foreign keys and
    declared relations, order the deletes, and refuse plans that touch too many rows.
-3. **`vilopa erase` / `vilopa access`**: execute, verify, and write an evidence record.
+3. **`vilopa erase`** (Postgres done) / **`vilopa access`**: execute, verify, and write an
+   evidence record. Next: Supabase auth and storage, S3, and `vilopa access`.
 4. **Service**: request intake, approvals, deadlines, retention sweeps, connectors.
 
 ## License

@@ -28,7 +28,12 @@ class MemorySource:
         self.data = data
 
     def select(
-        self, table_ref: str, columns: Sequence[str], conditions: Sequence[Condition]
+        self,
+        table_ref: str,
+        columns: Sequence[str],
+        conditions: Sequence[Condition],
+        *,
+        lock: bool = False,
     ) -> list[Row]:
         rows = self.data[table_ref.rsplit(".", 1)[1]]
         return [

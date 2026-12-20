@@ -11,7 +11,8 @@ tables but not random. Columns that sampling misses are still classified by name
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+import re
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 import psycopg
@@ -20,7 +21,7 @@ from psycopg import sql
 from vilopa.core import detect
 from vilopa.core.catalog import ColumnInfo, ForeignKey, Schema
 from vilopa.core.datamap import Normalizer
-from vilopa.engine.estimate import Condition, KeyCondition
+from vilopa.engine.estimate import Condition, KeyCondition, RefCondition
 
 Connection = psycopg.Connection[tuple[Any, ...]]
 
@@ -43,13 +44,14 @@ ORDER BY c.table_schema, c.table_name, c.ordinal_position
 """
 
 
-def connect(dsn: str, *, statement_timeout_ms: int = 30_000) -> Connection:
+def connect(dsn: str, *, statement_timeout_ms: int = 30_000, read_only: bool = True) -> Connection:
+    """Open a session. Read-only unless the caller is the executor, which writes."""
     conn = psycopg.connect(
         dsn,
         application_name="vilopa",
         options=f"-c statement_timeout={int(statement_timeout_ms)}",
     )
-    conn.read_only = True
+    conn.read_only = read_only
     return conn
 
 
@@ -100,12 +102,12 @@ WHERE c.contype = 'f'
 ORDER BY ns.nspname, cl.relname, c.conname
 """
 
-_NOT_NULL_SQL = """
-SELECT ns.nspname, cl.relname, a.attname
+_TABLE_COLUMNS_SQL = """
+SELECT ns.nspname, cl.relname, a.attname, format_type(a.atttypid, NULL), a.attnotnull
 FROM pg_attribute a
 JOIN pg_class cl ON cl.oid = a.attrelid
 JOIN pg_namespace ns ON ns.oid = cl.relnamespace
-WHERE a.attnotnull AND a.attnum > 0 AND NOT a.attisdropped
+WHERE a.attnum > 0 AND NOT a.attisdropped
   AND cl.relkind IN ('r', 'p')
   AND ns.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
 """
@@ -129,9 +131,13 @@ _ON_DELETE = {
     "d": "SET DEFAULT",
 }
 
+BATCH_ROWS = 1000
+"""Rows per DELETE or UPDATE statement, so one parameter array never grows unbounded."""
+
 
 def schema_info(conn: Connection) -> Schema:
-    """Foreign keys, NOT NULL columns and primary keys of every non-system schema.
+    """Foreign keys, column types, NOT NULL columns and primary keys of every non-system
+    schema.
 
     All schemas are read, not only the mapped ones: a foreign key from an unmapped schema
     into a mapped table still blocks a delete.
@@ -151,11 +157,17 @@ def schema_info(conn: Connection) -> Schema:
             conn.execute(_FOREIGN_KEYS_SQL).fetchall()
         )
     ]
-    not_null = [(str(s), str(t), str(c)) for s, t, c in conn.execute(_NOT_NULL_SQL).fetchall()]
+    not_null: list[tuple[str, str, str]] = []
+    types: dict[tuple[str, str, str], str] = {}
+    for s, t, c, data_type, is_not_null in conn.execute(_TABLE_COLUMNS_SQL).fetchall():
+        key = (str(s), str(t), str(c))
+        types[key] = str(data_type)
+        if is_not_null:
+            not_null.append(key)
     primary_keys = {
         (str(s), str(t)): tuple(cols) for s, t, cols in conn.execute(_PRIMARY_KEYS_SQL).fetchall()
     }
-    return Schema.build(foreign_keys, not_null, primary_keys)
+    return Schema.build(foreign_keys, not_null, primary_keys, types)
 
 
 def normalize_sql(column: sql.Composable, how: Normalizer) -> sql.Composable:
@@ -169,45 +181,42 @@ def normalize_sql(column: sql.Composable, how: Normalizer) -> sql.Composable:
 
 
 class Source:
-    """Read-only row access for the estimator (`vilopa.engine.estimate.Source`)."""
+    """Row access for the estimator and the executor (`vilopa.engine.execute.Target`).
 
-    def __init__(self, conn: Connection) -> None:
+    Reads compare key columns against parameter arrays cast to the column's own type when
+    `schema` knows it, so primary-key and foreign-key indexes are used. Writes only ever
+    address rows by primary key, or by the foreign key being detached. The caller owns the
+    transaction.
+    """
+
+    def __init__(self, conn: Connection, schema: Schema | None = None) -> None:
         self.conn = conn
+        self.schema = schema or Schema()
+
+    # --- reads ---
 
     def select(
-        self, table_ref: str, columns: Sequence[str], conditions: Sequence[Condition]
+        self,
+        table_ref: str,
+        columns: Sequence[str],
+        conditions: Sequence[Condition],
+        *,
+        lock: bool = False,
     ) -> list[tuple[str | None, ...]]:
         if not conditions:
             return []
-        _, schema, table = table_ref.split(".")
         params: list[Any] = []
-        clauses: list[sql.Composable] = []
-        for condition in conditions:
-            if isinstance(condition, KeyCondition):
-                clauses.append(
-                    sql.SQL("{} = ANY ({}::text[])").format(
-                        normalize_sql(sql.Identifier(condition.column), condition.normalize),
-                        sql.Placeholder(),
-                    )
-                )
-                params.append(list(condition.values))
-            else:
-                width = len(condition.columns)
-                left = sql.SQL(", ").join(
-                    sql.SQL("{}::text").format(sql.Identifier(c)) for c in condition.columns
-                )
-                arrays = sql.SQL(", ").join(
-                    sql.SQL("{}::text[]").format(sql.Placeholder()) for _ in range(width)
-                )
-                clauses.append(sql.SQL("({}) IN (SELECT * FROM unnest({}))").format(left, arrays))
-                params.extend([v[i] for v in condition.values] for i in range(width))
+        clauses = [self._condition(table_ref, c, params) for c in conditions]
         selected = (
             sql.SQL(", ").join(sql.SQL("{}::text").format(sql.Identifier(c)) for c in columns)
             if columns
             else sql.SQL("1")
         )
-        query = sql.SQL("SELECT {} FROM {} WHERE {}").format(
-            selected, sql.Identifier(schema, table), sql.SQL(" OR ").join(clauses)
+        query = sql.SQL("SELECT {} FROM {} WHERE {}{}").format(
+            selected,
+            _table(table_ref),
+            sql.SQL(" OR ").join(clauses),
+            sql.SQL(" FOR UPDATE") if lock else sql.SQL(""),
         )
         rows = self.conn.execute(query, params).fetchall()
         if not columns:
@@ -224,9 +233,136 @@ class Source:
         if row and row[0] is not None and float(row[0]) > 0:
             return int(row[0])
         exact = self.conn.execute(
-            sql.SQL("SELECT count(*) FROM {}").format(sql.Identifier(schema, table))
+            sql.SQL("SELECT count(*) FROM {}").format(_table(table_ref))
         ).fetchone()
         return int(exact[0]) if exact else 0
+
+    def column_type(self, table_ref: str, column: str) -> str | None:
+        _, schema, table = table_ref.split(".")
+        return self.schema.column_types.get((schema, table, column))
+
+    def primary_key(self, table_ref: str) -> tuple[str, ...] | None:
+        _, schema, table = table_ref.split(".")
+        return self.schema.primary_keys.get((schema, table))
+
+    def count_identifier(
+        self, table_ref: str, column: str, how: Normalizer, value: str, *, contains: bool
+    ) -> int:
+        """Rows whose column holds the identifier: equal after normalising, or, with
+        `contains`, anywhere inside the text (digits only, for a mobile number)."""
+        col = sql.Identifier(column)
+        if not contains:
+            test = sql.SQL("{} = %s").format(normalize_sql(col, how))
+        elif how is Normalizer.IN_MOBILE:
+            test = sql.SQL("strpos(regexp_replace({}::text, '[^0-9]', '', 'g'), %s) > 0").format(
+                col
+            )
+        else:
+            test = sql.SQL("strpos(lower({}::text), lower(%s)) > 0").format(col)
+        query = sql.SQL("SELECT count(*) FROM {} WHERE {}").format(_table(table_ref), test)
+        row = self.conn.execute(query, (value,)).fetchone()
+        return int(row[0]) if row else 0
+
+    # --- writes ---
+
+    def delete(
+        self, table_ref: str, key_columns: Sequence[str], keys: Sequence[tuple[str, ...]]
+    ) -> int:
+        changed = 0
+        for batch in _batches(keys):
+            params: list[Any] = []
+            where = self._condition(table_ref, RefCondition(tuple(key_columns), batch), params)
+            query = sql.SQL("DELETE FROM {} WHERE {}").format(_table(table_ref), where)
+            changed += self.conn.execute(query, params).rowcount
+        return changed
+
+    def update(
+        self,
+        table_ref: str,
+        key_columns: Sequence[str],
+        keys: Sequence[tuple[str, ...]],
+        changes: Mapping[str, str | None],
+    ) -> int:
+        # A replacement value only overwrites a value: NULL stays NULL, so pseudonymising
+        # never invents data for a person who had none.
+        assignments = sql.SQL(", ").join(
+            sql.SQL("{} = NULL").format(sql.Identifier(c))
+            if value is None
+            else sql.SQL("{0} = CASE WHEN {0} IS NULL THEN NULL ELSE %s END").format(
+                sql.Identifier(c)
+            )
+            for c, value in changes.items()
+        )
+        changed = 0
+        for batch in _batches(keys):
+            params: list[Any] = [v for v in changes.values() if v is not None]
+            where = self._condition(table_ref, RefCondition(tuple(key_columns), batch), params)
+            query = sql.SQL("UPDATE {} SET {} WHERE {}").format(
+                _table(table_ref), assignments, where
+            )
+            changed += self.conn.execute(query, params).rowcount
+        return changed
+
+    def detach(
+        self, table_ref: str, columns: Sequence[str], refs: Sequence[tuple[str, ...]]
+    ) -> int:
+        assignments = sql.SQL(", ").join(
+            sql.SQL("{} = NULL").format(sql.Identifier(c)) for c in columns
+        )
+        changed = 0
+        for batch in _batches(refs):
+            params: list[Any] = []
+            where = self._condition(table_ref, RefCondition(tuple(columns), batch), params)
+            query = sql.SQL("UPDATE {} SET {} WHERE {}").format(
+                _table(table_ref), assignments, where
+            )
+            changed += self.conn.execute(query, params).rowcount
+        return changed
+
+    # --- helpers ---
+
+    def _condition(self, table_ref: str, condition: Condition, params: list[Any]) -> sql.Composable:
+        if isinstance(condition, KeyCondition):
+            params.append(list(condition.values))
+            return sql.SQL("{} = ANY (%s::text[])").format(
+                normalize_sql(sql.Identifier(condition.column), condition.normalize)
+            )
+        _, schema, table = table_ref.split(".")
+        lefts: list[sql.Composable] = []
+        arrays: list[sql.Composable] = []
+        for i, column in enumerate(condition.columns):
+            data_type = self.schema.column_types.get((schema, table, column))
+            if data_type is None:
+                lefts.append(sql.SQL("{}::text").format(sql.Identifier(column)))
+                arrays.append(sql.SQL("%s::text[]"))
+            else:
+                lefts.append(sql.Identifier(column))
+                arrays.append(sql.SQL("%s::{}[]").format(_type_name(data_type)))
+            params.append([v[i] for v in condition.values])
+        if len(lefts) == 1:
+            return sql.SQL("{} = ANY ({})").format(lefts[0], arrays[0])
+        return sql.SQL("({}) IN (SELECT * FROM unnest({}))").format(
+            sql.SQL(", ").join(lefts), sql.SQL(", ").join(arrays)
+        )
+
+
+_TYPE_NAME = re.compile(r'^[A-Za-z_][A-Za-z0-9_ ."]*$')
+
+
+def _type_name(data_type: str) -> sql.Composable:
+    """A type name read from the database's own catalog (format_type), checked anyway."""
+    if not _TYPE_NAME.match(data_type):
+        raise ValueError(f"unexpected type name {data_type!r}")
+    return sql.SQL(data_type)
+
+
+def _table(table_ref: str) -> sql.Composable:
+    _, schema, table = table_ref.split(".")
+    return sql.Identifier(schema, table)
+
+
+def _batches(keys: Sequence[tuple[str, ...]]) -> list[tuple[tuple[str, ...], ...]]:
+    return [tuple(keys[i : i + BATCH_ROWS]) for i in range(0, len(keys), BATCH_ROWS)]
 
 
 def _sample(
