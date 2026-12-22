@@ -66,9 +66,12 @@ You do not have to write the map from scratch. Point `init` at a copy of your da
 ```console
 $ export DATABASE_URL=postgresql://...
 $ vilopa init
-wrote datamap.yaml: 10 tables. Review it before erasing:
+wrote datamap.yaml: 9 tables. Review it before erasing:
   - root: public.customers (the table whose row is the person)
-  - every table is set to erase: delete_row; mark records you must keep as retain
+  - kept, as the names look financial; confirm reason and period: public.invoices, public.payments
+  - kept because kept records point at them, personal data cleared: public.orders
+  - every other table is set to erase: delete_row
+  - left out, nothing to erase: public.order_items
   - guessed relation: public.events.customer_id -> public.customers.id
 ```
 
@@ -79,9 +82,14 @@ matches tables with an email column on the email, for guest rows with no user id
 findings appear as `# maybe` comments. The draft lints clean against the database it came
 from, and holds names and counts only, never values.
 
-It is a draft. **Every table is set to `delete_row`**: decide which records you must keep
-(tax invoices, payments) and mark them `retain` or `update_columns` before you erase anything.
-It never overwrites an existing file without `--force`.
+Tables named like financial records (invoices, payments, transactions, ledgers, refunds,
+audit logs) are **kept by default**, with a TODO reason and an 8-year period. The draft never
+deletes them unless you tell it to. Rows they point at (orders) are kept too, with the
+person's data cleared and their links set to NULL. Everything else is deleted.
+
+It is a draft. **Confirm every `TODO` reason and period with your advisor**, and mark any
+other records you must keep, before you erase anything. It never overwrites an existing
+file without `--force`.
 
 ## Finding personal data: `vilopa scan` and `vilopa lint`
 

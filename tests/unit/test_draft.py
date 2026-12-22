@@ -159,6 +159,83 @@ def test_composite_key_root_is_refused() -> None:
         make([col("users", "email", pii=PiiCategory.EMAIL)], schema, root="users")
 
 
+MONEY = [
+    *SHOP,
+    col("invoices", "id", "bigint"),
+    col("invoices", "order_id", "bigint"),
+    col("invoices", "created_by", "text"),
+    col("invoices", "issued_at", "timestamp with time zone"),
+    col("invoices", "billing_name", pii=PiiCategory.NAME),
+    col("payments", "id", "bigint"),
+    col("payments", "user_id", "bigint"),
+    col("payments", "upi_id", pii=PiiCategory.UPI_ID),
+]
+MONEY_SCHEMA = Schema.build(
+    [
+        *SHOP_SCHEMA.foreign_keys,
+        fk("invoices", "order_id", "orders"),
+        fk("payments", "user_id", "users"),
+    ],
+    not_null=[("public", "orders", "notes")],
+    primary_keys=pks("users", "orders", "order_lines", "invoices", "payments"),
+)
+
+
+def test_financial_records_are_kept_and_the_draft_still_plans() -> None:
+    result, dm = make(MONEY, MONEY_SCHEMA)
+
+    invoices = dm.tables["db.public.invoices"]
+    assert invoices.erase is TableErase.RETAIN
+    assert invoices.retain is not None
+    assert invoices.retain.reason.startswith("TODO")
+    assert (invoices.retain.period, invoices.retain.from_column) == ("P8Y", "issued_at")
+
+    # Kept invoices point at orders, so orders are kept with the person cleared out.
+    orders = dm.tables["db.public.orders"]
+    assert orders.erase is TableErase.UPDATE_COLUMNS
+    strategies = {name: str(c.strategy) for name, c in orders.columns.items()}
+    assert strategies == {"user_id": "nullify", "notes": "pseudonymize"}  # notes is NOT NULL
+
+    # Payments point straight at the person: their data stays, the link is cleared.
+    payments = dm.tables["db.public.payments"]
+    assert payments.erase is TableErase.UPDATE_COLUMNS
+    assert str(payments.columns["user_id"].strategy) == "nullify"
+    assert str(payments.columns["upi_id"].strategy) == "retain"
+
+    # Order lines hold no personal data and hang off kept orders: nothing to erase.
+    assert "db.public.order_lines" not in dm.tables
+    assert result.left_out == (("public", "order_lines"),)
+    assert any("confirm reason and period: public.invoices" in n for n in result.notes)
+
+    built = plan.build(dm, {"db": MONEY_SCHEMA})
+    assert built.ok, built.problems
+
+
+@pytest.mark.parametrize(
+    ("table", "kept"),
+    [
+        ("invoices", True),
+        ("payments", True),
+        ("wallet_transactions", True),
+        ("audit_logs", True),
+        ("payment_methods", False),  # the person's saved cards: theirs to erase
+        ("saved_cards", False),
+        ("orders", False),
+    ],
+)
+def test_which_names_look_like_records_to_keep(table: str, kept: bool) -> None:
+    reports = [
+        col("users", "id", "bigint"),
+        col("users", "email", pii=PiiCategory.EMAIL),
+        col(table, "id", "bigint"),
+        col(table, "user_id", "bigint"),
+        col(table, "note", pii=PiiCategory.FREE_TEXT),
+    ]
+    schema = Schema.build([fk(table, "user_id", "users")], primary_keys=pks("users", table))
+    _, dm = make(reports, schema)
+    assert (dm.tables[f"db.public.{table}"].erase is not TableErase.DELETE_ROW) is kept
+
+
 @pytest.mark.parametrize("name", ["on", "no", "null", "a#b", "Mixed:Case", "1st", "x'y"])
 def test_awkward_names_survive_yaml(name: str) -> None:
     reports = [
