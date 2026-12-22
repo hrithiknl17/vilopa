@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -15,7 +16,7 @@ import typer
 
 from vilopa import __version__
 from vilopa.connectors import postgres
-from vilopa.core import datamap, plan
+from vilopa.core import datamap, draft, plan
 from vilopa.core.detect import ColumnReport, Confidence
 from vilopa.core.lint import LintResult, lint
 from vilopa.core.plan import StepKind
@@ -123,6 +124,64 @@ def scan(
     typer.echo(
         f"\n{len(reports)} columns scanned, {len(found)} look like personal data ({by_level})"
     )
+
+
+@app.command("init")
+def init_command(
+    output: Annotated[
+        Path,
+        typer.Option("--output", "-o", dir_okay=False, help="Where to write the draft data map."),
+    ] = Path("datamap.yaml"),
+    dsn_env: Annotated[
+        str, typer.Option(help="Environment variable holding the Postgres connection string.")
+    ] = "DATABASE_URL",
+    connector: Annotated[str, typer.Option(help="Connector name to use in the data map.")] = "db",
+    schemas: Annotated[
+        list[str] | None, typer.Option("--schema", help="Only scan this schema. Repeatable.")
+    ] = None,
+    root: Annotated[
+        str | None,
+        typer.Option(help="The table whose row is the person, as schema.table. Guessed if unset."),
+    ] = None,
+    sample_rows: SampleRows = 200,
+    force: Annotated[bool, typer.Option("--force", help="Overwrite an existing file.")] = False,
+) -> None:
+    """Write a draft data map from a scan of a live Postgres database.
+
+    The draft maps every table linked to the person and every column that looks like
+    personal data, so `vilopa lint` passes on it. Every table is set to delete_row: review
+    it and mark what you must keep before running `vilopa erase`. Values are never written.
+    """
+    if not re.fullmatch(datamap.NAME_PATTERN, connector):
+        typer.echo(f"--connector {connector!r}: use lowercase letters, digits and _", err=True)
+        raise typer.Exit(2)
+    if not re.fullmatch(r"[A-Z][A-Z0-9_]*", dsn_env):
+        typer.echo(f"--dsn-env {dsn_env!r}: use an UPPER_CASE variable name", err=True)
+        raise typer.Exit(2)
+    if output.exists() and not force:
+        typer.echo(f"{output} exists; pass --force to overwrite it", err=True)
+        raise typer.Exit(2)
+    dsn = os.environ.get(dsn_env)
+    if not dsn:
+        typer.echo(f"environment variable {dsn_env} is not set", err=True)
+        raise typer.Exit(2)
+    try:
+        with postgres.connect(dsn) as conn:
+            reports = postgres.scan(conn, schemas=schemas, sample_rows=sample_rows)
+            facts = postgres.schema_info(conn)
+    except psycopg.Error as exc:
+        typer.echo(f"cannot scan the database in ${dsn_env}: {exc}", err=True)
+        raise typer.Exit(2) from exc
+    try:
+        result = draft.draft(reports, facts, connector=connector, dsn_env=dsn_env, root=root)
+    except draft.DraftError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(2) from exc
+    output.write_text(result.text, encoding="utf-8")
+    typer.echo(f"wrote {output}: {len(result.tables)} tables. Review it before erasing:")
+    for note in result.notes:
+        typer.echo(f"  - {note}")
+    typer.echo(f"\nnext: vilopa lint {output}, then vilopa plan {output} --principal ...")
 
 
 @app.command("lint")

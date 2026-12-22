@@ -4,7 +4,8 @@ Delete a person's data from every system you mapped, prove it, and hit the deadl
 Self-hosted. DPDP-aware. Not legal advice.
 
 > **Status: pre-alpha.** Try it on a copy of your data first. What exists today: the data map
-> format with a validator, `vilopa scan` and `vilopa lint` for finding personal data your map
+> format with a validator, `vilopa init` to draft one from your database,
+> `vilopa scan` and `vilopa lint` for finding personal data your map
 > misses, `vilopa plan` for a dry run, `vilopa erase` for Postgres, and a demo shop
 > seeded with canary data for testing erasure. Follow the [roadmap](#roadmap).
 
@@ -57,6 +58,30 @@ YAML language server get completion and validation from it.
 $ uv run vilopa datamap validate examples/bharat-bazaar/datamap.yaml
 examples/bharat-bazaar/datamap.yaml: ok (9 tables, 1 connector(s))
 ```
+
+### Start with a draft: `vilopa init`
+
+You do not have to write the map from scratch. Point `init` at a copy of your database:
+
+```console
+$ export DATABASE_URL=postgresql://...
+$ vilopa init
+wrote datamap.yaml: 10 tables. Review it before erasing:
+  - root: public.customers (the table whose row is the person)
+  - every table is set to erase: delete_row; mark records you must keep as retain
+  - guessed relation: public.events.customer_id -> public.customers.id
+```
+
+The draft picks the table that is the person (pass `--root schema.table` if it guesses
+wrong), maps every table linked to it and every column that looks like personal data, and
+matches tables with an email column on the email, for guest rows with no user id. A
+`customer_id` column with no foreign key becomes a relation marked as guessed. Weaker
+findings appear as `# maybe` comments. The draft lints clean against the database it came
+from, and holds names and counts only, never values.
+
+It is a draft. **Every table is set to `delete_row`**: decide which records you must keep
+(tax invoices, payments) and mark them `retain` or `update_columns` before you erase anything.
+It never overwrites an existing file without `--force`.
 
 ## Finding personal data: `vilopa scan` and `vilopa lint`
 
@@ -200,7 +225,7 @@ deterministic, so failures reproduce.
 
 1. ~~**`vilopa scan` and `vilopa lint`**~~ (done): find PII-looking columns in a live Postgres
    schema, and fail CI when a migration adds one the data map does not cover. Ships as a
-   GitHub Action.
+   GitHub Action. `vilopa init` drafts a data map from the same scan.
 2. ~~**`vilopa plan`**~~ (done): resolve a person across tables through foreign keys and
    declared relations, order the deletes, and refuse plans that touch too many rows.
 3. **`vilopa erase`** (Postgres done) / **`vilopa access`**: execute, verify, and write an
