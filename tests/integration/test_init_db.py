@@ -48,6 +48,11 @@ def test_draft_of_the_demo_shop_lints_and_plans(
     assert set(drafted.tables) >= set(hand.tables)
     tickets = drafted.tables["app_pg.public.support_tickets"]
     assert [(m.key, m.column) for m in tickets.match] == [("email", "contact_email")]
+    # Financial records are kept without any editing, as in the hand-written map.
+    erase = {name.split(".")[-1]: str(t.erase) for name, t in drafted.tables.items()}
+    assert erase["invoices"] == erase["payments"] == "retain"
+    assert erase["orders"] == "update_columns"
+    assert "order_items" not in erase
 
     lint = runner.invoke(app, ["lint", str(out)])
     assert lint.exit_code == 0, lint.output
@@ -55,6 +60,37 @@ def test_draft_of_the_demo_shop_lints_and_plans(
 
     built = plan.build(drafted, {"app_pg": postgres.schema_info(seeded)})
     assert built.ok, built.problems
+
+
+def test_erasing_with_the_unedited_draft_keeps_every_invoice(
+    seeded: Conn, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The mistake a user makes by trusting the draft must not cost them tax records."""
+    out = tmp_path / "datamap.yaml"
+    assert init(out).exit_code == 0
+    monkeypatch.setenv("VILOPA_PEPPER", "draft-test-pepper-0123456789abcdef")
+    row = seeded.execute(
+        "SELECT c.id, c.email FROM customers c WHERE EXISTS (SELECT 1 FROM orders o"
+        " JOIN invoices i ON i.order_id = o.id WHERE o.customer_id = c.id) LIMIT 1"
+    ).fetchone()
+    assert row is not None
+    customer_id, email = row
+
+    def count(sql: str, *params: object) -> object:
+        found = seeded.execute(sql, params).fetchone()
+        assert found is not None
+        return found[0]
+
+    invoices = count("SELECT count(*) FROM invoices")
+    payments = count("SELECT count(*) FROM payments")
+    seeded.commit()
+
+    result = runner.invoke(app, ["erase", str(out), "--principal", f"email:{email}", "--execute"])
+    assert result.exit_code in (0, 3), result.output  # 3: residue in someone else's text
+    assert count("SELECT count(*) FROM invoices") == invoices
+    assert count("SELECT count(*) FROM payments") == payments
+    assert count("SELECT count(*) FROM customers WHERE id = %s", customer_id) == 0
+    assert count("SELECT count(*) FROM orders WHERE customer_id = %s", customer_id) == 0
 
 
 def test_draft_holds_no_values(seeded: Conn, tmp_path: Path) -> None:

@@ -1,6 +1,6 @@
 [project]
 name = "vilopa"
-version = "0.0.3"
+version = "0.0.4"
 description = "Execute and verify data-erasure and access requests across your databases, storage and SaaS tools. Self-hosted, DPDP-aware."
 readme = "README.md"
 license = "Apache-2.0"

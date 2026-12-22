@@ -243,11 +243,20 @@ def build(dm: DataMap, schemas: Mapping[str, Schema]) -> Plan:
                 before[edge.parent].add(edge.child)
             else:
                 cols = ", ".join(edge.columns)
+                if child_table.erase is TableErase.RETAIN:
+                    fix = (
+                        f"Keep the {edge.parent} rows too, cleared of the person's data "
+                        "(erase: update_columns, with strategy: nullify on their link to the "
+                        f"person), or make this table update_columns with strategy: nullify "
+                        f"on {cols}"
+                    )
+                else:
+                    fix = f"Set strategy: nullify on {cols}, or delete the row"
                 problems.append(
                     Problem(
                         edge.child,
                         f"keeps rows that point at {edge.parent} through ({cols}), but erasure "
-                        f"deletes those rows. Set strategy: nullify on {cols}, or delete the row",
+                        f"deletes those rows. {fix}",
                     )
                 )
             continue

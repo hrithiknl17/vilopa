@@ -120,6 +120,8 @@ def test_kept_row_pointing_at_deleted_parent_is_a_problem() -> None:
     plan = build(dm, {"db": Schema.build([fk("orders", "user_id", "users")])})
     assert [p.path for p in plan.problems] == ["db.public.orders"]
     assert "keeps rows that point at db.public.users" in plan.problems[0].message
+    # A retained row cannot clear its own link, so the fix offered first is to keep the parent.
+    assert "Keep the db.public.users rows too" in plan.problems[0].message
 
 
 def test_unmapped_table_pointing_at_deleted_table_is_a_problem() -> None:
